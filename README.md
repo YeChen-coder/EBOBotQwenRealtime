@@ -575,12 +575,12 @@ Live since the afternoon of 11-23 (assistant and Engine restarted in the middle 
 
 ---
 
-The robot sent no audio for a whole day; a firmware upgrade fixed it (11-25)
+The robot sent no audio for a whole day (11-25)
 Problem: the daily check found that from 02:49 on 11-25 the robot stopped sending any audio, more than ten hours by the afternoon. The assistant log had over 4000 "Audio stream unavailable" lines that day, against a few dozen on a normal day. The robot stayed online and on its charging base, and Agora showed its audio track as published, but not a single byte arrived; video also stopped a few seconds after each rejoin. The Engine rejoined about 580 times and asked the robot to open its mic each time, with no effect.
 
-Cause: the problem was on the robot's side, not in our code. Signing in to the phone app showed a prompt to upgrade the robot's firmware.
+Cause: at the time we thought it was the robot's firmware (the phone app was prompting for an upgrade). Correction (11-29): the exact same failure came back on 11-29 with the new firmware already installed, and restarting the Engine alone fixed it. The real cause is in the Engine; see the 11-29 entry below.
 
-Fix: stopped the Engine first, so nothing on this computer was connected to the robot and couldn't interrupt the upgrade. After upgrading the firmware in the phone app, started the Engine again; audio arrived as soon as it connected, and video was stable.
+Fix: stopped the Engine, upgraded the firmware in the phone app, then started the Engine again; audio arrived as soon as it connected, and video was stable. What actually fixed it was the Engine restart.
 
 Recovered on the afternoon of 11-25 (middle of the night at home, assistant in standby).
 
@@ -616,3 +616,14 @@ Add to that whatever mess comes with sending everything halfway around the world
 So for now I've started the program I'd stopped earlier again. That's it, really, that's it. Once it was running I tried it: it still follows people normally, my computer is sending commands over the network to the little robot normally, its movements are right, and the video coming back is right. So the unsolved mystery will have to rest here for now.
 
 And even if this needed fixing or bug-hunting, that isn't on my side; it's still the manufacturer's problem.
+
+---
+
+The robot sent no audio for another day; this time we found the cause: Engine rejoins, not the firmware (11-29)
+Problem: the dashboard kept showing "Audio stream unavailable" and no new conversations were recorded. From 03:46 on 11-29 (afternoon at home) the robot sent no audio, 15 hours by 18:55. It was the same as 11-25: the robot was online, on its charging base, with good Wi-Fi, and Agora showed its audio track as subscribed, but not a single byte arrived; the Engine rejoined 600 times with no effect. The robot was already on the new firmware from 11-25.
+
+Cause: to fix the Engine segfaults on 11-23, the Engine now initializes the Agora service once per process and every rejoin reuses it. Before that, each rejoin built a new service, and the logs show each of those got audio straight away. Since the change, once the robot's audio drops mid-session, rejoins on the reused service can fail forever; only restarting the whole Engine process brings it back. 11-25 was the same: the Engine was restarted after the firmware upgrade, and the restart is what fixed it.
+
+Fix: stopped the Engine for 2 minutes and started it again by hand; audio arrived as soon as it connected, with nothing touched on the robot. Then changed the Engine: if the robot is in the channel but 3 rejoins in a row (about 5 minutes) get no audio even after asking it to open its mic, the Engine exits cleanly, stays offline for about a minute, and comes back as a fresh process, same as a manual restart. If the robot itself is broken a restart won't help, so restarts in a row wait longer each time (right away, 10 minutes, 30 minutes, then hourly), and it won't restart while the robot is speaking or the phone app is watching.
+
+Live since the evening of 11-29 (morning at home; Engine restarted while the assistant was in standby). If this happens again it should recover by itself in about 5 minutes; the log will show "restarting the bridge for a fresh Agora service". Tests: `tests/test_media_restart.py`; `tests/test_bridge_reconnect.py` (run in the engine image).

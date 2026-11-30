@@ -34,6 +34,7 @@ import ebo_cloud
 from pcm_talk import PcmTalkServer
 from audio_health import AudioHealth
 from talk_health import TalkHealth, tx_fault
+from media_restart import MediaRestart
 
 from agora.rtc.agora_service import AgoraService, AgoraServiceConfig
 from agora.rtc.agora_base import (
@@ -141,6 +142,10 @@ OP_SHOOT_MODE = OP_NIGHT_MODE  # legacy alias
 OP_PLAY_MOTION = 103005  # {"cycleMode": int, "moveId": int} — preset motion (MOVES)
 OP_PLAY_VOICE = 103007   # {"cycleMode": int, "voiceId": int}
 ROBOT_UID_PATH = "/data/robot_uid"  # ebo-qwen: uid that actually sends mic audio
+# ebo-qwen: restart the process when rejoins can't bring the robot mic back (media_restart.py).
+MEDIA_RESTART_PATH = "/data/media_restart.json"
+MEDIA_RESTART_EXIT = 75          # run.sh restarts any exit 15 s later
+MEDIA_RESTART_OFFLINE_S = int(os.environ.get("EBO_MEDIA_RESTART_OFFLINE_S", "45"))
 OP_DOCK = 103043         # manual return-to-base / start charging: {"startUp": bool} (MOVES)
 OP_PATROL = 103061       # start patrol: {"mode","trackTarget","routeId","voiceId"} (MOVES)
 OP_PATROL_STOP = 103063  # stop the running patrol (no payload)
@@ -341,8 +346,22 @@ class Bridge:
         self._session_started_at = time.time()
         self._video_diag_thread = None
         self._audio_obs = None
+        self.media_restart = MediaRestart(MEDIA_RESTART_PATH)
+        self.restart_reason = None       # set when we exit so run.sh starts a fresh process
+        self.terminate = threading.Event()   # SIGTERM/SIGINT (stop may also mean "restart")
 
     # ---------------- Agora ----------------
+
+    def _recover_robot_audio_and_count(self, *args):
+        self.media_restart.rejoin_result(self._recover_robot_audio(*args))
+
+    def _media_restart_reason(self, now):
+        """Why the process should restart for a fresh Agora service, or None (media_restart.py)."""
+        if not (self.connected and self.audio_enabled and self.listen_on):
+            return None
+        # Don't cut off something the robot is saying, or the official app watching.
+        busy = bool(self._pcm_stream is not None or self._tx_queue or self.other_viewers)
+        return self.media_restart.tick(now, self._microphone_healthy(), busy)
 
     def _recover_robot_audio(self, uid, rtc, obs, subscribe,
                              delays=AUDIO_SOURCE_RECOVERY_DELAYS):
@@ -370,10 +389,12 @@ class Bridge:
             except Exception as e:
                 log("[audio-recovery] mic re-open attempt failed:", e)
             subscribe("recovery-%d" % attempt)
-        if (rtc is self.rtc and obs is self._audio_obs
-                and str(uid) == self.robot_uid
-                and getattr(obs, "_n", [0])[0] == 0):
-            log("[audio-recovery] bounded retries exhausted; source health remains failed")
+        if (rtc is not self.rtc or obs is not self._audio_obs
+                or str(uid) != self.robot_uid):
+            return "stale"
+        if getattr(obs, "_n", [0])[0] > 0:
+            return "receiving"
+        log("[audio-recovery] bounded retries exhausted; source health remains failed")
         return "exhausted"
 
     def _agora_service(self):
@@ -528,7 +549,7 @@ class Bridge:
                     observer_generation = self._audio_obs
                     if observer_generation is not None:
                         threading.Thread(
-                            target=self._recover_robot_audio,
+                            target=self._recover_robot_audio_and_count,
                             args=(str(uid), rtc_generation, observer_generation, _sub),
                             name="audio-source-recovery",
                             daemon=True,
@@ -2561,6 +2582,7 @@ class Bridge:
 
         def _sig(signum, _frame):
             log("[*] signal %s received, shutting down" % signum)
+            self.terminate.set()
             self.stop.set()
         for s in (signal.SIGTERM, signal.SIGINT):
             try:
@@ -2627,6 +2649,16 @@ class Bridge:
                 # then rebuild at most once per 90 seconds while frames remain absent.
                 if time.time() - last_watchdog >= 10:
                     last_watchdog = time.time()
+                    # Rejoins reuse this process's Agora service; when the robot's mic gets stuck
+                    # they can go on failing for hours (11-25, 11-29) and only a fresh process
+                    # recovers it. Exit cleanly; run.sh starts a new one.
+                    why = self._media_restart_reason(last_watchdog)
+                    if why:
+                        log("[watchdog] %s — restarting the bridge for a fresh Agora service"
+                            % why, level="error")
+                        self.media_restart.restarting(last_watchdog)
+                        self.restart_reason = why
+                        break
                     reason = self._media_rejoin_reason(last_watchdog)
                     if reason:
                         log("[watchdog] %s after session grace; scheduling rejoin" % reason)
@@ -2729,7 +2761,14 @@ def main():
         "user": os.environ.get("EBO_MQTT_USER", ""),
         "pass": os.environ.get("EBO_MQTT_PASS", ""),
     }
-    Bridge(session, mqtt_conf, provider=provider, robot_id=robot_id).run()
+    bridge = Bridge(session, mqtt_conf, provider=provider, robot_id=robot_id)
+    bridge.run()
+    if bridge.restart_reason and not bridge.terminate.is_set():
+        # Stay out of the channel a while so the robot drops our old session too.
+        log("[*] offline %d s, then exiting (rc=%d) so run.sh starts a fresh bridge"
+            % (MEDIA_RESTART_OFFLINE_S, MEDIA_RESTART_EXIT))
+        bridge.terminate.wait(MEDIA_RESTART_OFFLINE_S)
+        return 0 if bridge.terminate.is_set() else MEDIA_RESTART_EXIT
     return 0
 
 

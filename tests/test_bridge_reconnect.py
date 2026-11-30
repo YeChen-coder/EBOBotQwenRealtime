@@ -103,4 +103,59 @@ b.set_connected(False)
 assert calls[-3:] == ['rtc2.disconnect', 'rtc2.release', 'rtm2.logout'], calls
 assert [r.name for r in b._retired_rtm] == ['rtm1', 'rtm2'] and b.rtm is None and b.rtc is None
 
+# 4. 麦克风卡死：机器人在、开麦 5 次 0 字节 → exhausted 计数；3 次以后要求重启进程
+#    （engine/media_restart.py，11-25 / 11-29 重连 600 次都没用）
+import tempfile  # noqa: E402
+from media_restart import MediaRestart  # noqa: E402
+
+
+class Obs:
+    def __init__(self):
+        self._n = [0]
+
+
+b.stop = threading.Event()
+b.media_restart = MediaRestart(tempfile.mkdtemp() + '/media_restart.json')
+b.audio_enabled = b.listen_on = b.connected = True
+b._pcm_stream, b._tx_queue, b.other_viewers = None, [], set()
+obs = Obs()
+b.rtc, b._audio_obs, b.robot_uid = FakeRtc('rtc3'), obs, '210010683'
+args = ('210010683', b.rtc, obs, lambda note: None, (0, 0, 0))
+for _ in range(3):
+    b._recover_robot_audio_and_count(*args)
+assert b.media_restart.failed == 3
+b._microphone_healthy = lambda: False
+assert b._media_restart_reason(1000.0)
+b.listen_on = False                               # 麦克风被关掉：不算故障
+assert b._media_restart_reason(1000.0) is None
+b.listen_on = True
+b._tx_queue = ['clip']                             # 正在往机器人播话：先不重启
+assert b._media_restart_reason(1000.0) is None
+b._tx_queue = []
+obs._n[0] = 5                                      # 有声音了 → receiving，计数清零
+b._recover_robot_audio_and_count(*args)
+assert b.media_restart.failed == 0
+b._audio_obs = Obs()                               # 已经换了一次连接 → stale，不算
+b._recover_robot_audio_and_count(*args)
+assert b.media_restart.failed == 0
+
+# 5. 该重启时，看门狗真的退出主循环并走正常的收尾（run.sh 随后起新进程）
+for name in ('_install_signals', 'connect_mqtt', 'connect_agora', '_start_pcm_server',
+             '_sender_loop', 'control_loop', '_check_talk_path', '_publish_audio_health',
+             '_publish_video_health'):
+    setattr(b, name, lambda *a, **k: None)
+b._routes_query_ts = 1
+b.stop = threading.Event()
+b.restart_reason = None
+b._media_restart_reason = lambda now: 'stuck'
+b._teardown = lambda: calls.append('teardown')
+b.media_restart = MediaRestart(tempfile.mkdtemp() + '/media_restart.json')
+calls.clear()
+t = threading.Thread(target=b.run, daemon=True)
+t.start()
+t.join(15)
+assert not t.is_alive(), 'run() did not return'
+assert b.restart_reason == 'stuck' and calls == ['teardown'], (b.restart_reason, calls)
+assert b.media_restart.streak == 1
+
 print('test_bridge_reconnect ok', file=sys.stderr)
