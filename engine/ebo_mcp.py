@@ -77,6 +77,31 @@ async def _robots() -> list[dict]:
     return r.json()
 
 
+# The robot reports its state every 2 s; older than this means the reports stopped (12-03..05:
+# hours of "charging" while it drove around) and the values are a guess.
+STATE_STALE_S = 30
+# A snapshot is the last frame the Engine has; older than this means live video is not arriving.
+FRAME_STALE_S = 10
+
+
+def _age(stamp, now: float | None = None) -> float | None:
+    try:
+        stamp = float(stamp)
+    except (TypeError, ValueError):
+        return None
+    if stamp <= 0:
+        return None
+    return max(0.0, (time.time() if now is None else now) - stamp)
+
+
+def _state_note(state: dict) -> str:
+    age = _age(state.get("state_at"))
+    if age is None or age < STATE_STALE_S:
+        return ""
+    return (f"STALE: the robot's last state report was {age / 60:.0f} min ago; battery/charging/"
+            f"docked are old values, not the current state")
+
+
 def _node(robots: list[dict], node: str) -> str:
     return node or (robots[0]["node"] if robots else "ebo")
 
@@ -89,8 +114,14 @@ async def _state(node: str = "") -> dict:
     node = _node(robots, node)
     for r in robots:
         if r.get("node") == node:
-            return {"node": node, "online": r.get("online"), "camera": r.get("camera"),
-                    **(r.get("state") or {})}
+            st = r.get("state") or {}
+            out = {"node": node, "online": r.get("online"), "camera": r.get("camera"), **st}
+            age = _age(st.get("state_at"))
+            out["state_age_s"] = None if age is None else round(age)
+            note = _state_note(st)
+            if note:
+                out["state_note"] = note
+            return out
     return {"error": f"robot '{node}' not found"}
 
 
@@ -116,16 +147,17 @@ async def ebo_list() -> str:
     robots = await _robots()
     if not robots:
         return "No robots found."
-    return "\n".join(
-        f"- node={r.get('node')} name={r.get('name')} online={r.get('online')} "
-        f"battery={(r.get('state') or {}).get('battery')}% "
-        f"charging={(r.get('state') or {}).get('charging')} "
-        f"docked={(r.get('state') or {}).get('docked')} "
-        f"driving_mode={(r.get('state') or {}).get('move_mode')} "
-        f"obstacle_avoid={(r.get('state') or {}).get('avoid_obstacle')} "
-        f"night_vision={(r.get('state') or {}).get('night_vision')} camera={r.get('camera')}"
-        for r in robots
-    )
+    lines = []
+    for r in robots:
+        st = r.get("state") or {}
+        note = _state_note(st)
+        lines.append(
+            f"- node={r.get('node')} name={r.get('name')} online={r.get('online')} "
+            f"battery={st.get('battery')}% charging={st.get('charging')} docked={st.get('docked')} "
+            f"driving_mode={st.get('move_mode')} obstacle_avoid={st.get('avoid_obstacle')} "
+            f"night_vision={st.get('night_vision')} camera={r.get('camera')}"
+            + (f" — {note}" if note else ""))
+    return "\n".join(lines)
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -135,16 +167,25 @@ async def ebo_state(node: str = "") -> dict:
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def ebo_look(node: str = "") -> Image:
+async def ebo_look(node: str = ""):
     """SEE what the robot sees: a fresh live snapshot (JPEG). ALWAYS call this right before ebo_move
-    to check the path is clear. If the image is black, call ebo_wake and retry after ~2 s."""
+    to check the path is clear. If the image is black, call ebo_wake and retry after ~2 s. When live
+    video is not arriving, the image is the last frame the Engine had and a warning says how old."""
     robots = await _robots()
     node = _node(robots, node)
     r = await _get("/api/snapshot", params={"node": node})
     if r.status_code != 200 or not r.content:
         raise RuntimeError("no snapshot (robot asleep? call ebo_wake) — HTTP %s" % r.status_code)
+    image = Image(data=r.content, format="jpeg")
+    robot = next((x for x in robots if x.get("node") == node), {})
+    age = _age((robot.get("video_health") or {}).get("last_frame_at"))
+    if age is not None and age >= FRAME_STALE_S:
+        # 12-04: a "live" look returned a frame 90 min old and was read as the current scene.
+        # Don't count it as a look either: ebo_move must not drive on an old picture.
+        return [image, f"STALE: live video is not arriving; this is the last frame, "
+                       f"{age / 60:.0f} min old. Not the current scene. Try ebo_wake."]
     _last_look[node] = time.time()
-    return Image(data=r.content, format="jpeg")
+    return image
 
 
 @mcp.tool()

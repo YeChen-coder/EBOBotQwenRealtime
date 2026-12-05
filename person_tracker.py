@@ -48,6 +48,10 @@ DOCK_RETRY_SECONDS = 300
 # 640x360 画面里小于这个面积的“人”不理（走廊远处真人约 4400 像素，窗外剪影约 1200）
 MIN_PERSON_PIXELS = 2500
 SCAN_CONFIRM_DELAY = 1.0  # 自识别看到人后隔这么久同一方向再看一次，两次都在才算 # 发了回充但还没充上电，这么久之后再试一次
+# 回充连着失败这么多次就不再自己试，原地等人放回去（真充上电或看板“结束冷却”后恢复）。
+# 平时最多连败 3 次、第 4 次能回去（11-30、12-01）；12-05 白天座被撞歪，它试了 41 次、
+# 中间转圈找人 45 次，一直到 3% 的电。第一次失败后也不再转圈找人：找人不能帮它找到座
+MAX_DOCK_ATTEMPTS = 5
 # 早上播天气时跳的一段舞（约 16 秒，命令还有 1~2 秒延迟；天气录音约 20 秒，跳完她回话时履带已经停了）。
 # ('drive', 速度, 秒) 往前冲；('turn', 角度) 按角度转（103001，正 = 右）。
 # 实测（10-28 真机）：转圈、扭动都用按角度转——转得准、快（360° 实际转约 1 秒），贴着家具也转得开；
@@ -140,6 +144,8 @@ class PersonTracker:
         self.search_steps_left = 0
         self.travel = 0.0        # 离开充电座后累计前进量，用来判断是否还在座旁
         self.dock_requested_at: float | None = None
+        self.dock_failures = 0      # 连着几次回充没充上电（真充上电才清零）
+        self.dock_gave_up = False   # 连败 MAX_DOCK_ATTEMPTS 次：原地等人放回去
         self.last_move_wall = 0.0
         self.rest_until = 0.0     # 用户让它回去充电后，这段时间内不追人
         left = timers.remaining(config.timers_path, 'dock_rest')
@@ -203,9 +209,13 @@ class PersonTracker:
         return time.time() - self.last_seen_wall <= seconds
 
     def _fresh_state(self, snapshot: dict) -> bool:
-        # 充电状态定期刷新；只采信最后一次移动之后读到的状态，
-        # 否则刚驶离充电座时的旧状态会被当成还在座上
-        return snapshot.get('robot_state_checked_at', 0) > self.last_move_wall + 5
+        # 充电状态定期刷新；只采信最后一次移动之后机器人上报的状态，
+        # 否则刚驶离充电座时的旧状态会被当成还在座上。看的是机器人上报的时间，不是查询时间：
+        # 12-03 查询一直是新的，内容却是几小时前的“在充电”，它被当成还在座上，连着“出座”133 次
+        stamp = snapshot.get('robot_state_at')
+        if stamp is None:
+            stamp = snapshot.get('robot_state_checked_at', 0)
+        return (stamp or 0) > self.last_move_wall + 5
 
     def _on_dock(self, snapshot: dict) -> bool:
         return snapshot.get('robot_charging') is True and self._fresh_state(snapshot)
@@ -293,6 +303,14 @@ class PersonTracker:
             self.state.update(tracking_status='resting', tracking_rest_seconds=round(self.rest_until - now))
             return None
         snapshot = self.state.snapshot()
+        if snapshot.get('robot_state_stale'):
+            # 机器人的上报停了，不知道它在不在座上：不跟人也不回充。当成在座上会一直“笔直出座”
+            # 往前冲（12-03），当成不在座上会在座上原地转、卡住。Engine 收不到上报会自己重启恢复
+            with self.lock:
+                if any(now - d.received_at <= DETECTION_MAX_AGE for d in self.tracks.values()):
+                    self.last_person_at = now
+            self.state.update(tracking_status='robot_state_unknown')
+            return None
         on_dock = self._on_dock(snapshot)
         # “被跟随带离”只记在内存里，程序重启就丢了（实测：重启后机器人在外面待了 46 分钟没回去）。
         # 机器人自己报告“没在充电”也算不在座上；位置不明，所以这种情况不转圈找人、直接回充
@@ -303,6 +321,14 @@ class PersonTracker:
             self.search_steps_left = 0
             self.travel = 0.0
             self.dock_requested_at = None
+            if self.dock_gave_up:
+                LOG.info('Robot is charging again; automatic docking resumes')
+            self.dock_failures = 0
+            self.dock_gave_up = False
+        if self.dock_gave_up:
+            # 回充连着失败（座被挪了/卡住了）：原地等人放回去，不再跟人跑、不再试
+            self.state.update(tracking_status='dock_failed')
+            return None
         move = self.decide(now)
         if now - self.last_person_at <= DETECTION_MAX_AGE:
             if self.searching or self.dock_requested_at:
@@ -347,8 +373,18 @@ class PersonTracker:
             if now - self.dock_requested_at < DOCK_RETRY_SECONDS:
                 self.state.update(tracking_status='returning_to_dock')
                 return None
-            LOG.warning('Robot not charging %ds after dock command; retrying', DOCK_RETRY_SECONDS)
             self.dock_requested_at = None
+            self.dock_failures += 1
+            if self.dock_failures >= MAX_DOCK_ATTEMPTS:
+                LOG.warning('Robot still not charging after %d dock attempts; giving up until it is back '
+                            'on the charger', self.dock_failures)
+                self.dock_gave_up = True
+                self.searching = False
+                self.search_steps_left = 0
+                self.state.update(tracking_status='dock_failed')
+                return None
+            LOG.warning('Robot not charging %ds after dock command (attempt %d of %d); retrying',
+                        DOCK_RETRY_SECONDS, self.dock_failures, MAX_DOCK_ATTEMPTS)
         if absent < self.dock_after:
             self.state.update(tracking_status='waiting')
             return None
@@ -356,7 +392,11 @@ class PersonTracker:
             return None
         if not self.searching:
             self.searching = True
-            if self.travel < NEAR_DOCK_TRAVEL:
+            if self.dock_failures:
+                LOG.info('No person for %.0f min; docking again without a search (attempt %d of %d)',
+                         absent / 60, self.dock_failures + 1, MAX_DOCK_ATTEMPTS)
+                self.search_steps_left = 0
+            elif self.travel < NEAR_DOCK_TRAVEL:
                 LOG.info('No person for %.0f min and still near the dock (travel %.1f); docking without a search',
                          absent / 60, self.travel)
                 self.search_steps_left = 0
@@ -422,6 +462,9 @@ class PersonTracker:
     def dance(self) -> bool:
         """早上播天气时开心地跳一段（后台跑，不等）。跳的时候不跟人；跳完照常跟人，
         没人就按老规矩 dock_after 秒后回充。冷却中（刚让它回去充电）不跳。"""
+        # 不知道在不在座上（上报停了）就不跳：在座上原地转会卡住；回充连败等人时也不跳
+        if self.state.snapshot().get('robot_state_stale') or self.dock_gave_up:
+            return False
         with self.lock:
             if self.dancing or time.monotonic() < self.rest_until or not self.allowed():
                 return False
@@ -471,6 +514,10 @@ class PersonTracker:
         was_resting = time.monotonic() < self.rest_until
         self.rest_until = 0.0
         self.dock_requested_at = None
+        # 回充连败后原地等着的，也从这里恢复（比如人已经放回去了，但状态还没更新）
+        was_resting = was_resting or self.dock_gave_up
+        self.dock_failures = 0
+        self.dock_gave_up = False
         timers.save(self.config.timers_path, 'dock_rest', 0)
         self.state.update(tracking_status='idle', tracking_rest_seconds=0)
         LOG.info('Cooldown ended from the dashboard; following resumes')

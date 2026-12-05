@@ -27,6 +27,7 @@ from memory import MemoryManager, SessionRecord
 from weather_brief import WeatherBrief
 from bedtime import Bedtime
 from person_tracker import PersonTracker
+import robot_state
 from scan_detector import ScanDetector
 from standby_voice import StandbyVoice, VoiceTurn
 from state import RuntimeState
@@ -90,27 +91,30 @@ class Supervisor:
         self.wake.quiet(self.config.quiet_seconds)
 
     def dock_and_rest(self) -> dict:
-        """看板按钮：不在座上充电就回座；不论在不在，都开始冷却（调试频繁重启时防止它又跑出来）。"""
+        """看板按钮：除非确定正在充电，都发回充；不论在不在，都开始冷却（调试频繁重启时防止它又跑出来）。"""
         # 不能用看板缓存的状态：它 10 秒才刷新一次，机器人刚开出去时还显示“在充电”。现查一次；
-        # 刚动过的话 Engine 上报的 charging 也还没更新，宁可多发一次回充
-        charging = False
+        # 刚动过的话 Engine 上报的 charging 也还没更新，宁可多发一次回充。
+        # 只有“确定在充电”才不发：12-05 凌晨机器人明明在屋里，Engine 给的是几小时前的“在充电”，
+        # 按了两次都只冷却、没发回充。状态太旧、读不到都当不知道，照发（真在充电时机器人不理这条命令）
+        charging = None
         try:
-            charging = str(self.speaker.ebo.robot_state().get('charging')).lower() == 'true'
+            charging = robot_state.charging(self.speaker.ebo.robot_state())
         except Exception as exc:
             LOG.warning('Cannot read robot state before docking: %s', exc)
         if self.tracker is not None and time.time() - self.tracker.last_move_wall < 20:
-            charging = False
-        if not charging:
+            charging = None
+        if charging is not True:
             try:
                 self.speaker.ebo.command('dock')
-                LOG.info('Dashboard: returning to dock and starting the cooldown')
+                LOG.info('Dashboard: returning to dock and starting the cooldown%s',
+                         ' (robot state unknown)' if charging is None else '')
             except Exception as exc:
                 LOG.warning('Dock command failed: %s', exc)
         else:
             LOG.info('Dashboard: already charging; starting the cooldown only')
         if self.tracker is not None:
             self.tracker.rest(self.config.dock_rest_seconds)
-        return {'accepted': True, 'docking': not charging,
+        return {'accepted': True, 'docking': charging is not True,
                 'rest_seconds': self.config.dock_rest_seconds if self.tracker is not None else 0}
 
     def handle_dock_request(self):
@@ -452,6 +456,7 @@ class MediaCapture:
         """音频健康检查循环；每分钟顺带检查机器人状态（充电/桌面模式）"""
         next_robot_check = 0.0
         next_night_vision = 0.0
+        was_stale = False
         while not self.stopping.is_set():
             if time.monotonic() >= next_robot_check:
                 # 视觉跟随要尽快知道机器人是否在充电座上（在座上不能原地转）
@@ -463,12 +468,28 @@ class MediaCapture:
                     if self.config.night_vision_auto and time.monotonic() >= next_night_vision:
                         self.ebo.set_night_vision_auto()
                         next_night_vision = time.monotonic() + 6 * 3600
+                    now_wall = time.time()
+                    # 机器人上报停了时 Engine 给的是旧状态：太旧就当“不知道”（robot_state.py）
+                    stale = robot_state.is_stale(robot, now_wall)
+                    age = robot_state.report_age(robot, now_wall)
+                    if stale != was_stale:
+                        if stale:
+                            LOG.warning('Robot state is stale (%s); treating charging/docked as unknown',
+                                        'no report yet' if age is None else f'last report {age:.0f} s ago')
+                        else:
+                            LOG.info('Robot state reports are fresh again')
+                        was_stale = stale
                     self.state.update(
-                        robot_docked=str(robot.get('docked')).lower() == 'true',
-                        robot_charging=str(robot.get('charging')).lower() == 'true',
+                        robot_docked=robot_state.docked(robot, now_wall),
+                        robot_charging=robot_state.charging(robot, now_wall),
                         robot_desktop_mode=str(robot.get('desktop_mode')).lower() == 'true',
                         robot_battery=robot.get('battery'),
-                        robot_state_checked_at=time.time(),
+                        # 跟随用它判断“动过之后的新状态到了没有”：用机器人上报的时间，不是查询时间
+                        # （12-03 查询一直很新，内容却是几小时前的）。旧版 Engine 没有就按查询时间
+                        robot_state_at=(robot_state.report_at(robot) or 0.0) if 'state_at' in robot else now_wall,
+                        robot_state_age=None if age is None else round(age),
+                        robot_state_stale=stale,
+                        robot_state_checked_at=now_wall,
                         robot_state_error='',
                     )
                 except Exception as exc:
@@ -824,6 +845,9 @@ def main():
         audio_capture_transport='',
         robot_docked=None,
         robot_charging=None,
+        robot_state_at=None,
+        robot_state_age=None,
+        robot_state_stale=False,
         robot_desktop_mode=None,
         robot_state_error='',
     )

@@ -158,4 +158,70 @@ assert not t.is_alive(), 'run() did not return'
 assert b.restart_reason == 'stuck' and calls == ['teardown'], (b.restart_reason, calls)
 assert b.media_restart.streak == 1
 
+# 6. 机器人的消息（12-04 23:01：重新登录后 35 秒里 56 条落在换下来的 RTM 客户端上）照常处理，
+#    同一条消息两边都收到只算一次。以前被当成“迟到消息”扔掉，状态上报冻住好几个小时
+import collections  # noqa: E402
+import json  # noqa: E402
+import types  # noqa: E402
+
+b._rtm_seen, b._rtm_seen_lock = collections.deque(maxlen=32), threading.Lock()
+b._telemetry_at, b._battery_logged, b.sid, b.telemetry = None, None, None, {}
+published = []
+b._publish_telemetry = lambda: published.append(dict(b.telemetry))
+b._check_sleep_on_dock = lambda: None
+report = {'id': ebo_bridge.OP_TELEMETRY, 'timestamp': 1, 'data': {'battery': {
+    'adapterStatus': 0, 'chargeStatus': 1, 'percentage': 16}}}
+msg = types.SimpleNamespace(message=json.dumps(report).encode())
+b._on_rtm(msg)
+assert b._telemetry_at and published[-1]['battery']['percentage'] == 16
+b._on_rtm(msg)                                     # 同一条又从另一个客户端来了
+assert len(published) == 1
+report['timestamp'], report['data']['battery']['chargeStatus'] = 3, 0
+b._on_rtm(types.SimpleNamespace(message=json.dumps(report).encode()))
+assert len(published) == 2 and published[-1]['battery']['chargeStatus'] == 0
+# 一模一样的上报隔 2 秒再来（充满了、状态没变）：是新上报，要刷新上报时间，不能当重复扔掉
+b._rtm_seen = collections.deque([(r, t - 2.0) for r, t in b._rtm_seen], maxlen=32)
+before = b._telemetry_at
+b._on_rtm(types.SimpleNamespace(message=json.dumps(report).encode()))
+assert len(published) == 3 and b._telemetry_at > before
+
+# 7. 机器人在频道里（有画面/声音）但一直没有状态上报：30 秒再问一次，120 秒重启进程；
+#    正在往机器人播话时先不重启（engine/telemetry_watch.py）
+from telemetry_watch import TelemetryWatch  # noqa: E402
+
+b2 = object.__new__(ebo_bridge.Bridge)
+b2.telemetry_watch = TelemetryWatch(tempfile.mkdtemp() + '/telemetry_restart.json')
+b2._telemetry_at, b2._rtm_retired_msgs = 1000.0, 0
+b2._robot_in_session = lambda: True
+b2._pcm_stream, b2._tx_queue, b2.other_viewers = None, [], set()
+asked = []
+b2._query_robot_state = lambda: asked.append(1)
+assert b2._telemetry_restart_reason(1010.0) is None
+assert b2._telemetry_restart_reason(1040.0) is None   # 再问一次（后台线程）
+import time  # noqa: E402
+time.sleep(0.3)
+assert asked == [1], asked
+b2._tx_queue = ['clip']
+assert b2._telemetry_restart_reason(1130.0) is None
+b2._tx_queue = []
+why = b2._telemetry_restart_reason(1130.0)
+assert why and 'no state report' in why, why
+b2._robot_in_session = lambda: False               # 睡着了：本来就不会有上报
+assert b2._telemetry_restart_reason(5000.0) is None
+
+# 8. 该重启时看门狗退出主循环，走正常收尾
+b._media_restart_reason = lambda now: None
+b._media_rejoin_reason = lambda now: None
+b._telemetry_restart_reason = lambda now: 'no reports'
+b.telemetry_watch = TelemetryWatch(tempfile.mkdtemp() + '/telemetry_restart.json')
+b.stop = threading.Event()
+b.restart_reason = None
+calls.clear()
+t = threading.Thread(target=b.run, daemon=True)
+t.start()
+t.join(15)
+assert not t.is_alive(), 'run() did not return'
+assert b.restart_reason == 'no reports' and calls == ['teardown'], (b.restart_reason, calls)
+assert b.telemetry_watch.streak == 1
+
 print('test_bridge_reconnect ok', file=sys.stderr)

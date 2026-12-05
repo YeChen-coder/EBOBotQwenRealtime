@@ -4,7 +4,7 @@
   MSYS_NO_PATHCONV=1 docker cp engine/ebo_mcp.py ebo-qwen-engine:/tmp/mcptest/
   MSYS_NO_PATHCONV=1 docker cp tests/test_ebo_mcp.py ebo-qwen-engine:/tmp/mcptest/
   MSYS_NO_PATHCONV=1 docker exec -w /tmp/mcptest ebo-qwen-engine python test_ebo_mcp.py"""
-import asyncio, json, os, sys
+import asyncio, json, os, sys, types
 from pathlib import Path
 
 here = Path(__file__).resolve().parent
@@ -72,6 +72,31 @@ async def main():
         assert r.data['asks'][0]['status'] == 'asked'
         r = await client.call_tool('ebo_seen', {})
         assert assistant_calls[-1][2]['params'] == {'name': '妈妈', 'day': 'today'} and r.data['times_seen'] == 3
+
+        # 12-05：机器人上报停了，Engine 给的是 6 小时前的“3%、没在充电”。ebo_list / ebo_state 要说出来
+        now = __import__('time').time()
+        robot['state'] = {'charging': 'false', 'docked': 'true', 'battery': 3, 'state_at': now - 6 * 3600}
+        r = await client.call_tool('ebo_list', {})
+        assert 'STALE' in text(r) and '360 min' in text(r), text(r)
+        r = await client.call_tool('ebo_state', {})
+        assert r.data['state_age_s'] >= 6 * 3600 - 5 and 'STALE' in r.data['state_note'], r.data
+        robot['state'] = {'charging': 'true', 'docked': 'true', 'state_at': now - 1}
+        assert 'STALE' not in text(await client.call_tool('ebo_list', {}))
+        assert 'state_note' not in (await client.call_tool('ebo_state', {})).data
+
+        # 12-04：一次“现场画面”其实是 90 分钟前的最后一帧。要说明，而且不算看过（不能凭旧画面开车）
+        async def fake_get(path, **kw):
+            return types.SimpleNamespace(status_code=200, content=b'\xff\xd8\xff\xe0jpeg')
+        ebo_mcp._get = fake_get
+        robot['video_health'] = {'last_frame_at': now - 90 * 60}
+        ebo_mcp._last_look.clear()
+        r = await client.call_tool('ebo_look', {})
+        notes = [c.text for c in r.content if getattr(c, 'type', '') == 'text']
+        assert any(c.type == 'image' for c in r.content) and notes and 'STALE' in notes[0] and '90 min' in notes[0], r
+        assert 'ebo' not in ebo_mcp._last_look
+        robot['video_health'] = {'last_frame_at': now - 1}
+        r = await client.call_tool('ebo_look', {})
+        assert [c.type for c in r.content] == ['image'] and 'ebo' in ebo_mcp._last_look, r
 
 asyncio.run(main())
 print('all ebo_mcp tests passed')

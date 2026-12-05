@@ -250,17 +250,17 @@ Also, before the robot's microphone audio enters any of the above, it goes throu
 4. **Too close** (box height ≥ 80%) → stop, **never reverse**.
 5. **A person it has already centered on who hasn't moved** (e.g. sleeping, watching TV) → stop readjusting.
 6. After every move, wait for the video to settle and a fresh detection before deciding the next step.
-7. **Don't move when**: the assistant is paused, someone is talking, or the 18-minute cooldown after "go charge" is running.
+7. **Don't move when**: the assistant is paused, someone is talking, the 18-minute cooldown after "go charge" is running, the robot's state hasn't updated for over 30 seconds, or docking kept failing and it's waiting to be put back.
 
 **C. When nobody is found**
 1. **No person seen for 5 minutes**:
    - Not far from the dock, or position uncertain (e.g. the program just restarted) → **go straight back to the dock**.
    - Far away → **search spin**.
 2. **Search spin**: turn 30 degrees at a time, 24 times (two full turns). At each stop, check with its own **YOLOv9-s 320 (onnxruntime, CPU)**: threshold 0.5, one check each on the full frame and the left and right halves; check again 1 second later, and it only counts if both checks see someone.
-3. Person found → stop spinning, turn over and follow. Two full turns and still nobody → back to the dock. If it still isn't charging 5 minutes after returning, try again.
+3. Person found → stop spinning, turn over and follow. Two full turns and still nobody → back to the dock. If it still isn't charging 5 minutes after returning, try again (without another search spin). After 5 attempts in a row without charging it stops trying and waits to be put back; it resumes once it's charging or when "End cooldown" is pressed on the dashboard.
 
 **D. Periodic background tasks**
-- **Every 10 seconds**, read the robot's status (charging or not) to tell whether it's on the dock.
+- **Every 10 seconds**, read the robot's status (charging or not) to tell whether it's on the dock. The robot normally reports every 2 seconds; if there has been no report for over 30 seconds, the status counts as unknown and isn't trusted.
 - If **desktop mode** is on, turn it off automatically (the robot is always on the floor).
 - **Every 6 hours**, set night vision to "auto".
 
@@ -627,3 +627,20 @@ Cause: to fix the Engine segfaults on 11-23, the Engine now initializes the Agor
 Fix: stopped the Engine for 2 minutes and started it again by hand; audio arrived as soon as it connected, with nothing touched on the robot. Then changed the Engine: if the robot is in the channel but 3 rejoins in a row (about 5 minutes) get no audio even after asking it to open its mic, the Engine exits cleanly, stays offline for about a minute, and comes back as a fresh process, same as a manual restart. If the robot itself is broken a restart won't help, so restarts in a row wait longer each time (right away, 10 minutes, 30 minutes, then hourly), and it won't restart while the robot is speaking or the phone app is watching.
 
 Live since the evening of 11-29 (morning at home; Engine restarted while the assistant was in standby). If this happens again it should recover by itself in about 5 minutes; the log will show "restarting the bridge for a fresh Agora service". Tests: `tests/test_media_restart.py`; `tests/test_bridge_reconnect.py` (run in the engine image).
+
+---
+
+The dashboard said "charging" while the robot was wandering the room; "Return to dock and cool down" did nothing (12-03 to 12-05)
+Problem: in the early hours of 12-05 (home time, same below) the dashboard kept saying "Charging on the dock" while the robot was clearly off it, and pressing "Return to dock and cool down" did nothing at all. During the day the dashboard then kept saying "3%, not charging". The dock had been knocked askew, the robot couldn't get back by itself, and in the end family members put it back when they came home. The logs show the same thing happened on the evening of 12-03.
+
+Cause: the robot reports its battery and charging state every 2 seconds; the Engine only forwards it and never asks. The 11-23 segfault fix added a rule: drop every message that arrives on a replaced (old) RTM client. In practice, after a second RTM login in the same process (the mic watchdog's rejoins, or switching the session off and on), all of the robot's messages kept arriving on the old client and the new one got none, so all of them were dropped. The Engine was left with the last state it had and served it for hours:
+1. Stuck on "charging": person following thought the robot was still on the dock, so every time it saw someone it "drove straight off the dock", 133 times over two days, and it never started the "nobody around, go back" timer. The dashboard button saw "already charging" and only started the cooldown, without sending the dock command.
+2. In the morning the Engine restarted itself over the mic problem, read one "not charging" report, and froze again. Following started docking, but with the dock askew it couldn't get back: it retried every 5 minutes with two search spins in between, 41 attempts and 45 spins, until the battery was at 3%.
+The two days of repeated rejoins on 11-25 and 11-29 were the same (188 and 466 "drive off the dock" that day); nobody noticed then.
+
+Fix:
+1. Engine: messages that arrive on an old client are handled as usual, and one that arrives on both is handled once. The state now carries the time of the robot's last report. If the robot is in the channel (video or audio arriving) but hasn't reported for 30 seconds, the Engine asks again; after 120 seconds it restarts itself (restarts in a row wait longer each time).
+2. Assistant: state older than 30 seconds counts as unknown; the dashboard says "State not updating", and person following holds still: no driving off the dock, no docking. The dashboard button skips the dock command only when it knows the robot is charging. After 5 failed dock attempts in a row it stops trying and waits to be put back (normally at most 3 fail in a row and the 4th works); after the first failure it no longer does search spins.
+3. Claude's tools (MCP): ebo_list / ebo_state say so when the state is old; when live video isn't arriving, a look says the image is the last frame and how many minutes old it is, and it doesn't count as a look, so it can't be used to drive. During this investigation one "live view" was actually 90 minutes old.
+
+Live since the evening of 12-04 (noon on 12-05 at home; restarted while the assistant was in standby). Tried on the real robot: switching the session off and on, the reports kept coming and the robot's replies arrived; before the fix, the same steps stopped the reports at once. Tests: `tests/test_telemetry_watch.py`, `tests/test_dock_state.py`; `tests/test_bridge_reconnect.py` (run in the engine image); `tests/test_ebo_mcp.py` (run in the engine container).

@@ -20,6 +20,7 @@ Config via env:
 """
 from ebo_log import log, raw     # MUST be first: silences the Agora SDK's stdout noise
 
+import collections
 import json
 import os
 import subprocess
@@ -35,6 +36,7 @@ from pcm_talk import PcmTalkServer
 from audio_health import AudioHealth
 from talk_health import TalkHealth, tx_fault
 from media_restart import MediaRestart
+from telemetry_watch import TelemetryWatch
 
 from agora.rtc.agora_service import AgoraService, AgoraServiceConfig
 from agora.rtc.agora_base import (
@@ -146,6 +148,8 @@ ROBOT_UID_PATH = "/data/robot_uid"  # ebo-qwen: uid that actually sends mic audi
 MEDIA_RESTART_PATH = "/data/media_restart.json"
 MEDIA_RESTART_EXIT = 75          # run.sh restarts any exit 15 s later
 MEDIA_RESTART_OFFLINE_S = int(os.environ.get("EBO_MEDIA_RESTART_OFFLINE_S", "45"))
+# ebo-qwen: restart the process when the robot stops reporting its state (telemetry_watch.py).
+TELEMETRY_RESTART_PATH = "/data/telemetry_restart.json"
 OP_DOCK = 103043         # manual return-to-base / start charging: {"startUp": bool} (MOVES)
 OP_PATROL = 103061       # start patrol: {"mode","trackTarget","routeId","voiceId"} (MOVES)
 OP_PATROL_STOP = 103063  # stop the running patrol (no payload)
@@ -233,6 +237,11 @@ class Bridge:
         self.account = self.s["rtm_user"].rsplit("_", 1)[-1]
         self.sid = self.s.get("sid")
         self.telemetry = {}
+        self._telemetry_at = None   # wall time of the last telemetry report (None = none yet)
+        self._rtm_retired_msgs = 0  # messages that arrived on a retired RTM client (diagnostics)
+        self._rtm_seen = collections.deque(maxlen=32)   # (raw, time) of recent messages: drop duplicates
+        self._rtm_seen_lock = threading.Lock()
+        self._battery_logged = None
         self.settings = {}
         self.motion = {}          # current MotionSettings (obstacle avoidance, steering, etc.)
         self.info = {}
@@ -347,6 +356,7 @@ class Bridge:
         self._video_diag_thread = None
         self._audio_obs = None
         self.media_restart = MediaRestart(MEDIA_RESTART_PATH)
+        self.telemetry_watch = TelemetryWatch(TELEMETRY_RESTART_PATH)
         self.restart_reason = None       # set when we exit so run.sh starts a fresh process
         self.terminate = threading.Event()   # SIGTERM/SIGINT (stop may also mean "restart")
 
@@ -563,8 +573,15 @@ class Bridge:
 
         class RtmH(IRtmEventHandler):
             def on_message_event(o, event):
-                if bridge._rtm_gen is rtm_gen:     # a retired client's late message: drop it
-                    bridge._on_rtm(event)
+                # After a second RTM login in this process, the robot's messages keep arriving
+                # HERE, on the retired (logged-out) client, and the new client gets none: 56 in
+                # 35 s on 12-04 23:01. The 11-23 generation check dropped them as "late
+                # messages", which froze telemetry for hours (12-03..05, also 11-25/11-29) and
+                # swallowed every reply. They are the robot's real messages: handle them.
+                # _on_rtm drops a message delivered to both clients.
+                if bridge._rtm_gen is not rtm_gen:
+                    bridge._rtm_retired_msgs += 1
+                bridge._on_rtm(event)
 
             def on_login_result(o, req, err):
                 log("[RTM] login result:", err)
@@ -1499,11 +1516,58 @@ class Bridge:
             self.connected = True
             try:
                 self.connect_agora()
-                self.send(OP_HANDSHAKE, {"userId": self.account})
+                self._query_robot_state()
             except Exception as e:
                 log("[wake] rejoin failed:", e)
         finally:
             self._rejoin_lock.release()
+
+    def _query_robot_state(self):
+        """Handshake and ask for settings/motion, as a fresh process does after joining."""
+        self.send(OP_HANDSHAKE, {"userId": self.account})
+        time.sleep(1)
+        self.send(OP_GET_SETTINGS)
+        self.send(OP_MOTION_GET)
+
+    def _log_battery_change(self, data):
+        """Log the battery block once, then whenever a charging/adapter/status field changes.
+        The docked flag is derived from adapterStatus/chargeStatus, and on the Air 2S
+        adapterStatus was not -1 while the robot was off the base (12-05); this records what
+        the fields really do."""
+        b = (data or {}).get("battery") or {}
+        if not isinstance(b, dict):
+            return
+        keys = {k: v for k, v in b.items()
+                if any(w in k.lower() for w in ("status", "charg", "adapter"))}
+        if keys != self._battery_logged:
+            first = self._battery_logged is None
+            self._battery_logged = keys
+            log("[battery] %s" % json.dumps(b if first else keys, sort_keys=True))
+
+    def _robot_in_session(self):
+        """The robot is in our session right now: its video frames or mic audio are arriving."""
+        if not self.connected:
+            return False
+        if self.video and self.video.is_streaming():
+            return True
+        return bool(self._microphone_healthy())
+
+    def _telemetry_restart_reason(self, now):
+        """Why to restart the process because telemetry stopped, or None (telemetry_watch.py)."""
+        action = self.telemetry_watch.tick(now, self._telemetry_at, self._robot_in_session())
+        if action == "requery":
+            log("[telemetry] no state report for %d s while the robot is in the session; asking again"
+                " (%d messages so far arrived on a retired RTM client and were handled)"
+                % (self.telemetry_watch.silent_for(now, self._telemetry_at), self._rtm_retired_msgs))
+            threading.Thread(target=self._query_robot_state, daemon=True).start()
+        elif action == "restart":
+            # Don't cut off something the robot is saying, or the official app watching.
+            if self._pcm_stream is not None or self._tx_queue or self.other_viewers:
+                return None
+            return ("robot sent no state report for %d s while in the session (%d messages arrived "
+                    "on a retired RTM client and were handled)"
+                    % (self.telemetry_watch.silent_for(now, self._telemetry_at), self._rtm_retired_msgs))
+        return None
 
     def set_connected(self, on):
         """Master session switch. OFF: leave the Agora session so the robot can sleep (no
@@ -1524,10 +1588,7 @@ class Bridge:
                     log("[*] session refresh failed (continuing):", e)
             try:
                 self.connect_agora()
-                self.send(OP_HANDSHAKE, {"userId": self.account})
-                time.sleep(1)
-                self.send(OP_GET_SETTINGS)
-                self.send(OP_MOTION_GET)
+                self._query_robot_state()
                 self.send(OP_GET_ROUTES)
             except Exception as e:
                 log("[!] reconnect failed:", e)
@@ -1627,6 +1688,17 @@ class Bridge:
             raw = event.message
             if isinstance(raw, (bytes, bytearray)):
                 raw = raw.decode("utf-8", "replace")
+        except Exception:
+            return
+        # The same message can reach both the current and a retired RTM client (see RtmH):
+        # handle it once. Both copies arrive together, so only a repeat within a second counts;
+        # an identical report 2 s later is a new report and must refresh the report time.
+        now = time.time()
+        with self._rtm_seen_lock:
+            if any(r == raw and now - t < 1.0 for r, t in self._rtm_seen):
+                return
+            self._rtm_seen.append((raw, now))
+        try:
             obj = json.loads(raw)
         except Exception:
             return
@@ -1646,6 +1718,8 @@ class Bridge:
             self.sid = obj["rsid"]
         if mid == OP_TELEMETRY:
             self.telemetry = data
+            self._telemetry_at = time.time()
+            self._log_battery_change(data)
             self._publish_telemetry()
             self._check_sleep_on_dock()
         elif mid == OP_SETTINGS:
@@ -2405,6 +2479,8 @@ class Bridge:
                 return None
 
         payload = {
+            # wall time of the robot's last state report; consumers treat old state as unknown
+            "state_at": round(self._telemetry_at, 1) if self._telemetry_at else None,
             "battery": b.get("percentage"),
             "charging": "true" if b.get("chargeStatus") else "false",
             "wifi": t.get("wifiStrength"),
@@ -2657,6 +2733,12 @@ class Bridge:
                         log("[watchdog] %s — restarting the bridge for a fresh Agora service"
                             % why, level="error")
                         self.media_restart.restarting(last_watchdog)
+                        self.restart_reason = why
+                        break
+                    why = self._telemetry_restart_reason(last_watchdog)
+                    if why:
+                        log("[watchdog] %s — restarting the bridge" % why, level="error")
+                        self.telemetry_watch.restarting(last_watchdog)
                         self.restart_reason = why
                         break
                     reason = self._media_rejoin_reason(last_watchdog)

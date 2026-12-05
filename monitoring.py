@@ -326,7 +326,9 @@ function render(h) {
       ? ({following:tag(T('跟随中','Following'),'info'), centered:tag(T('已对准','Centered'),'ok'), too_close:tag(T('太近，停住','Too close, holding'),'warn'),
           paused:tag(T('暂停','Paused'),'idle'), waiting:tag(T('没看到人，原地等','No one seen, waiting'),'idle'), searching:tag(T('转圈找人','Turning to search'),'warn'),
           returning_to_dock:tag(T('回充电座','Returning to dock'),'info'), resting:tag(T('休息中（让它去充电了）','Resting (sent to charge)'),'info'),
-          leaving_dock:tag(T('驶离充电座','Leaving the dock'),'info')}[h.tracking_status] || tag(T('等待看到人','Waiting to see someone'),'idle'))
+          leaving_dock:tag(T('驶离充电座','Leaving the dock'),'info'),
+          dock_failed:tag(T('回充连着失败，原地等人放回去','Docking kept failing; waiting to be put back'),'bad'),
+          robot_state_unknown:tag(T('机器人状态没更新，先不动','Robot state not updating; holding still'),'warn')}[h.tracking_status] || tag(T('等待看到人','Waiting to see someone'),'idle'))
       : tag(T('未启用','Disabled'),'idle');
   const words = h.wake_words ? h.wake_words.split(',') : [];
   const wakeHow = (words.length ? T('说“' + words.join('”/“') + '”马上醒', 'Say "' + words.join('" / "') + '" to wake instantly') : '')
@@ -353,9 +355,12 @@ function render(h) {
       [T('已保存回复','Replies saved'), h.assistant_outputs_persisted], [T('上次回复','Last reply'), ago(h.last_assistant_output_at)],
       [T('用户转录条数','User transcripts'), h.user_transcripts_received], [T('流式失败','Stream failures'), h.speaker_stream_failures],
       [T('改用 URL 播放','URL playback fallbacks'), h.speaker_stream_fallbacks], [T('请求回复次数','Responses requested'), h.manual_responses_requested]]),
-    // 机器人上报的 docked 在离开充电座后很久都不复位，只能按是否在充电判断
-    card(T('机器人状态','Robot status'), h.robot_charging == null ? tag(T('未知','Unknown'),'idle') : h.robot_charging ? tag(T('在充电座上充电','Charging on the dock'),'info') : tag(T('不在充电座','Off the dock'),'ok'), [
-      [T('电量','Battery'), (h.robot_battery ?? '—') + (h.robot_battery != null ? '%' : '')],
+    // 机器人上报的 docked 在离开充电座后很久都不复位，只能按是否在充电判断。
+    // 上报停了时 Engine 给的是旧状态（12-05 凌晨：人在屋里乱跑，这里还写“在充电”），太旧就写“没更新”
+    card(T('机器人状态','Robot status'), h.robot_state_stale ? tag(T('状态没更新','State not updating'),'warn')
+      : h.robot_charging == null ? tag(T('未知','Unknown'),'idle') : h.robot_charging ? tag(T('在充电座上充电','Charging on the dock'),'info') : tag(T('不在充电座','Off the dock'),'ok'), [
+      [T('电量','Battery'), (h.robot_battery ?? '—') + (h.robot_battery != null ? '%' : '') + (h.robot_state_stale ? T('（旧数据）',' (old)') : '')],
+      [T('机器人上次上报','Last robot report'), h.robot_state_at ? ago(h.robot_state_at) : '—'],
       [T('桌面模式','Desk mode'), h.robot_desktop_mode == null ? '—' : h.robot_desktop_mode ? tag(T('开（会自动关闭）','On (will be turned off)'),'warn') : T('关','Off')]]),
     card(T('视觉跟随','Person following'), tracking, [
       ['MQTT', h.tracking_enabled ? yes(h.mqtt_connected) : '—'], [T('人相对中心','Offset from center'), h.tracking_offset ?? '—'],
@@ -536,7 +541,7 @@ $('dockrest').onclick = async () => {
     if (!r.ok) throw new Error(j.error || r.status);
     const mins = Math.round(j.rest_seconds / 60);
     note(() => !j.rest_seconds ? T('已发回充命令（视觉跟随没开，不需要冷却）','Dock command sent (person following is off, no cooldown needed)')
-      : j.docking ? T(`正在回充电座，冷却 ${mins} 分钟`, `Returning to the dock; ${mins} min cooldown`)
+      : j.docking ? T(`已发回充命令，冷却 ${mins} 分钟`, `Dock command sent; ${mins} min cooldown`)
                   : T(`已经在充电，开始冷却 ${mins} 分钟`, `Already charging; ${mins} min cooldown started`));
   } catch (e) { note(() => T('失败：','Failed: ') + e.message); }
   setTimeout(() => { btn.disabled = false; }, 3000);
