@@ -290,6 +290,9 @@ class Supervisor:
             if night_context is None and self.bedtime is not None and self.bedtime.in_hours():
                 night_context = self.bedtime.night_context()
             conversation.night_context = night_context or ''
+            # 家里交代一句都不要提的人和事（bedtime_family.txt）：跟妈妈、或认不出是谁的时候都带上，白天也算
+            if self.bedtime is not None and (user_id == 'guest' or profile.display_name == self.config.bedtime_name):
+                conversation.family_note = self.bedtime.family_note()
             conversation.addressee = self.wake.addressee
             conversation.wake_words = self.wake.wake_words
             conversation.on_dock_request = self.handle_dock_request

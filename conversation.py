@@ -119,6 +119,7 @@ class Conversation:
         self.spoken_first = ''
         self.spoken_first_note = ''   # 说那段话时还做了什么（如“开心地转了个圈”）
         self.night_context = ''       # 深夜的对话：夜聊口吻和今晚谈资（bedtime.py）
+        self.family_note = ''         # 家里交代一句都不要提的人和事（bedtime.py 的 family_note）
         self.startup_audio: deque[bytes] = deque(maxlen=600)  # 100 ms 块 -> 最多 60 s
         self.startup_lock = threading.Lock()
 
@@ -254,6 +255,8 @@ class Conversation:
             text += GUEST_NOTE
         if self.memory_context:
             text += f'\n\n{self.memory_context}\n'
+        if self.family_note:
+            text += self.family_note
         if self.night_context:
             text += self.night_context
         if self.opening_prompt:

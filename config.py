@@ -92,6 +92,7 @@ class Config:
     bedtime_prepare_time: str = '20:30'  # 联网准备今晚谈资
     bedtime_model: str = 'qwen-plus'     # 准备谈资用的模型（要能联网搜索），按顺序试
     bedtime_dir: str = '/data/bedtime'
+    bedtime_family_path: str = '/data/bedtime_family.txt'  # 家里写的：住哪老家哪、喜好、回忆话头、捎的话、不要提（不进 git）
     greet_context: str = ''  # 家人的背景（工作等），写进迎接提示词；隐私，只放 .env
     voice_wake_enabled: bool = True
 
@@ -244,6 +245,7 @@ class Config:
             'bedtime_hours': 'EBO_BEDTIME_HOURS',
             'bedtime_prepare_time': 'EBO_BEDTIME_PREPARE_TIME',
             'bedtime_model': 'EBO_BEDTIME_MODEL',
+            'bedtime_family_path': 'EBO_BEDTIME_FAMILY',
             'greet_context': 'EBO_GREET_CONTEXT',
             'voice_wake_enabled': 'EBO_VOICE_WAKE_ENABLED',
             'whisper_model': 'EBO_WHISPER_MODEL',

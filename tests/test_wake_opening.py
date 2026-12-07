@@ -116,7 +116,7 @@ def instructions(pid, name):
     c = Conversation.__new__(Conversation)
     c.config = types.SimpleNamespace(instructions='你是猫猫。')
     c.profile = types.SimpleNamespace(id=pid, display_name=name)
-    c.memory_context = c.night_context = c.opening_prompt = c.spoken_first = ''
+    c.memory_context = c.night_context = c.opening_prompt = c.spoken_first = c.family_note = ''
     return c._instructions()
 
 assert GUEST_NOTE in instructions('guest', '家人')

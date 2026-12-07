@@ -43,7 +43,7 @@ The project is **self-contained**: the robot adapter (EBO Engine), person detect
 | `frigate` | Person detection for visual following | `frigate/config.yml` |
 | `mosquitto` | Frigate event bus | `frigate/mosquitto.conf` |
 
-Main modules: `runtime.py` (main loop, dashboard API), `conversation.py` (one conversation), `qwen_realtime.py` (Qwen Realtime client), `asr_realtime.py` (separate speech recognition during a conversation: judge first, then hand the turn to the conversation model), `standby_voice.py` (standby wake), `wake_match.py` (wake-word matching by pronunciation), `addressee.py` (is this speech for the robot?), `greeter.py` (greets family members when they come home), `person_tracker.py` (following + auto-docking), `scan_detector.py` (its own double-check during search spins), `ebo_transport.py` (audio transport to the Engine), `monitoring.py` (logs and dashboard).
+Main modules: `runtime.py` (main loop, dashboard API), `conversation.py` (one conversation), `qwen_realtime.py` (Qwen Realtime client), `asr_realtime.py` (separate speech recognition during a conversation: judge first, then hand the turn to the conversation model), `standby_voice.py` (standby wake), `wake_match.py` (wake-word matching by pronunciation), `addressee.py` (is this speech for the robot?), `greeter.py` (greets family members when they come home), `person_tracker.py` (following + auto-docking), `scan_detector.py` (its own double-check during search spins), `ebo_transport.py` (audio transport to the Engine), `monitoring.py` (logs and dashboard), `bedtime.py` (evening chats with Mom).
 
 ## Start / stop
 
@@ -70,6 +70,7 @@ To move to another PC, just copy the whole project folder (including `.env`, `da
 - `.env`: Qwen key, Engine token and feature switches; see `.env.example`
 - `data/engine/`: robot account and pairing data (`options.json` etc.)
 - `data/`: transcripts, reply recordings (kept 7 days), Whisper model cache, Frigate database
+- `data/bedtime_family.txt`: family notes for the bedtime chat (where we live, her likes, messages to pass on, people and things never to bring up); format in `bedtime_family.example.txt`
 - `logs/assistant.log`: assistant log (rotated automatically)
 
 > ⚠️ Unofficial hobby project, not affiliated with Enabot. The Engine talks to the Enabot cloud through reverse engineering, using your own account and devices.
@@ -644,3 +645,22 @@ Fix:
 3. Claude's tools (MCP): ebo_list / ebo_state say so when the state is old; when live video isn't arriving, a look says the image is the last frame and how many minutes old it is, and it doesn't count as a look, so it can't be used to drive. During this investigation one "live view" was actually 90 minutes old.
 
 Live since the evening of 12-04 (noon on 12-05 at home; restarted while the assistant was in standby). Tried on the real robot: switching the session off and on, the reports kept coming and the robot's replies arrived; before the fix, the same steps stopped the reports at once. Tests: `tests/test_telemetry_watch.py`, `tests/test_dock_state.py`; `tests/test_bridge_reconnect.py` (run in the engine image); `tests/test_ebo_mcp.py` (run in the engine container).
+
+---
+
+The bedtime chat was Sun Yingsha every night and Mom got bored of it: topics now rotate (12-05 to 12-07)
+Problem: at 21:30 the robot offers to chat. All 12 offers in the last two weeks opened with "there's news about Sun Yingsha", and two of the 3–5 topics prepared each night were always table tennis. Mom turned most of them down; once she said she already knew, because she had watched the match herself. The daily-life topic kept repeating too: the same river-boat story showed up 4 times.
+
+Cause:
+1. The offer prompt said "for example, news about Sun Yingsha", so the model opened with it every time.
+2. All kinds of topics went into one web search, and the results were almost all Sun Yingsha; when I tried adding hometown and fruit, those came back empty.
+3. Each night searched from scratch, without knowing what earlier nights had covered.
+
+Fix:
+1. Kinds rotate by date: local news, hometown news, seasonal fruit, light trending topics online, two of them each night. Sun Yingsha only every other night, about off-court moments rather than scores. Solar terms and traditional festivals add one item on the day itself (solar terms by formula; festivals from a checked date table that runs to the Lantern Festival of 2028).
+2. One search per kind, sent together; a kind that comes back empty is searched once more. The hometown is a small county that often has no news within three days, so it searches at the city level and accepts the past week.
+3. The last 5 nights' titles go to the model, so the same story isn't written again.
+4. The offer opens with that night's first item instead of always Sun Yingsha.
+5. Notes the family writes live in `data/bedtime_family.txt` (not in git; format in `bedtime_family.example.txt`): where we live, the hometown, her likes, prompts about the old days (about one every three nights), messages from her daughter (delivered on the night of the offer, never repeated), and people and things never to bring up. The never-mention list applies in the daytime too, whenever it's talking to Mom or can't tell who it is. Edits take effect without a restart.
+
+Live since the afternoon of 12-07 (early morning of 12-08 at home; restarted while the assistant was in standby). Before going live I ran two nights against the real web search: snow back in the hometown, seasonal fruit, Sun Yingsha carrying off the tournament's panda mascot, what to eat on the 大雪 solar term, plus a prompt about the old days. Tests: `tests/test_bedtime.py`.

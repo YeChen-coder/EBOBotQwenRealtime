@@ -43,7 +43,7 @@ EBO 机器人的家庭语音助手，**不用唤醒词**，自然接话：
 | `frigate` | 人体检测，供视觉跟随 | `frigate/config.yml` |
 | `mosquitto` | Frigate 事件总线 | `frigate/mosquitto.conf` |
 
-主要代码：`runtime.py`（主程序、看板接口）、`conversation.py`（一次对话）、`qwen_realtime.py`（通义千问客户端）、`asr_realtime.py`（对话中单独的语音识别，先判断再交给对话模型）、`standby_voice.py`（待机唤醒）、`wake_match.py`（唤醒词按读音比对）、`addressee.py`（判断是不是在跟机器人说话）、`greeter.py`（家人回家时主动打招呼）、`person_tracker.py`（视觉跟随与自动回充）、`scan_detector.py`（转圈找人时自己再看一眼）、`ebo_transport.py`（与 Engine 的音频传输）、`monitoring.py`（日志与看板）。
+主要代码：`runtime.py`（主程序、看板接口）、`conversation.py`（一次对话）、`qwen_realtime.py`（通义千问客户端）、`asr_realtime.py`（对话中单独的语音识别，先判断再交给对话模型）、`standby_voice.py`（待机唤醒）、`wake_match.py`（唤醒词按读音比对）、`addressee.py`（判断是不是在跟机器人说话）、`greeter.py`（家人回家时主动打招呼）、`person_tracker.py`（视觉跟随与自动回充）、`scan_detector.py`（转圈找人时自己再看一眼）、`ebo_transport.py`（与 Engine 的音频传输）、`monitoring.py`（日志与看板）、`bedtime.py`（晚上主动陪妈妈闲聊）。
 
 ## 启动 / 停止
 
@@ -70,6 +70,7 @@ EBO 机器人的家庭语音助手，**不用唤醒词**，自然接话：
 - `.env`：通义千问 Key、Engine Token 和各项开关，参考 `.env.example`
 - `data/engine/`：机器人账号与配对信息（`options.json` 等）
 - `data/`：对话记录、回复录音（保留 7 天）、Whisper 模型缓存、Frigate 数据库
+- `data/bedtime_family.txt`：睡前陪聊用的家庭资料（住在哪、喜好、姐姐捎的话、不要提的人和事），格式见 `bedtime_family.example.txt`
 - `logs/assistant.log`：助手日志（自动轮转）
 
 > ⚠️ 非官方的个人项目，与 Enabot 无关。Engine 通过逆向工程与 Enabot 云端通信，使用的是你自己的账号和设备。
@@ -643,3 +644,22 @@ Engine 的 bridge 每天崩一次，查清楚了（11-23）
 3. 给 Claude 用的工具（MCP）：状态太旧时 ebo_list / ebo_state 会直接说出来；看画面时如果视频没在来，会说明这是几分钟前的最后一帧，而且不算"看过"，不能凭旧画面开车。这次排查时就有一张"现场画面"其实是 90 分钟前的。
 
 已经上线（12-04 晚上，家里 12-05 中午，助手待机时重启的）。在真机上试过：会话关了又开，状态上报不断，机器人的回复也收得到；修之前同样的操作，上报马上就停了。测试：`tests/test_telemetry_watch.py`、`tests/test_dock_state.py`；`tests/test_bridge_reconnect.py`（engine 镜像里跑）；`tests/test_ebo_mcp.py`（engine 容器里跑）。
+
+---
+
+睡前陪聊天天都是孙颖莎，妈妈听腻了：谈资改成轮着来（12-05 到 12-07）
+问题：晚上 21:30 机器人主动搭话，这两周 12 次全是"莎莎有个新消息"，每晚准备的 3~5 条谈资里固定有两条乒乓。妈妈多半直接不听；有一次说"我知道"，比赛她自己早就看过了。另外那条生活新闻老在重复，同一条游船新闻出现了 4 次。
+
+原因：
+1. 主动搭话的提示词里写死了"比如孙颖莎的新消息"，模型每次都拿这件开头。
+2. 几类谈资放在一次联网搜索里，搜回来的几乎全是孙颖莎；试着加上老家、水果两类，也是空的。
+3. 每晚都是重新去搜，不知道前几晚聊过什么。
+
+解决：
+1. 按日期轮着来：本地新鲜事、老家新鲜事、应季水果、网上轻松的热门，每晚轮到两类。孙颖莎隔一晚才有一条，不讲比分，讲场外的趣事。节气和传统节日只在当天加一条老讲究（节气用公式算，节日用查过的日期表，只到 2028 年元宵）。
+2. 每类单独搜一次，几类一起发；哪类搜回来是空的就再搜一次。老家是个小县城，三天内经常没有新闻，改成按市搜、放宽到一周。
+3. 前 5 晚的标题一起交给模型，同一件事不再写。
+4. 主动搭话用当晚第 1 条起头，不再固定说孙颖莎。
+5. 家里写的资料放在 `data/bedtime_family.txt`（不进 git，格式见 `bedtime_family.example.txt`）：住在哪、老家在哪、她的喜好、聊从前的话头（大约三晚一条）、姐姐捎的话（主动搭话那晚带到，说过就不再说）、一句都不要提的人和事。"不要提"白天也算：跟妈妈、或者认不出是谁的时候都带上。改这个文件不用重启。
+
+已经上线（12-07 下午，家里 12-08 凌晨，助手待机时重启的）。上线前用真的联网搜索试了两晚：老家下雪、应季水果、孙颖莎抱走赛事的熊猫玩偶、大雪节气吃什么，再加一条聊从前的话头。测试：`tests/test_bedtime.py`。
